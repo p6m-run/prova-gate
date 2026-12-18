@@ -1,0 +1,24 @@
+# This repository's own suite (proofs/), named "Prova suite" so the only check named Prova comes
+# from verdict.yaml. It uploads its run record, which the verdict reads, as for any gated repo.
+name: Proofs
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  suite:
+    name: Prova suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: prova-rs/run-action@fc176fc464ce1f222f75e5f9ae7e658ebc9f11b2 # v1.0.70
+        with:
+          version: v0.30.35

@@ -1,0 +1,122 @@
+# SOC 2 CM-03 "Proofs Required": the check named Prova, decided by a workflow the pull request
+# can't edit (docs/design.md). The CM-03 ruleset requires it through its `workflows` rule, pinned
+# to a commit of this repository, so it runs in the target repository but is read from here.
+#
+# The target repository's own suite still runs in its own workflow, renamed (not "Prova"), and
+# uploads its run record with prova-rs/run-action. This workflow waits for it, compares the head's
+# records with the base's (scripts/compare.sh), and, where the repository declares claims, attests
+# them as the base declares them.
+name: CM-03 Proofs Required
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  merge_group:
+
+permissions:
+  actions: read
+  contents: read
+
+concurrency:
+  group: cm03-verdict-${{ github.event.pull_request.number || github.event.merge_group.head_sha }}
+  cancel-in-progress: true
+
+env:
+  PROVA_VERSION: v0.30.35
+  # Pinned here, not read from beside the download: a replaced release asset fails the check.
+  PROVA_SHA256: f36c0bceff85906b5ba8a6f8177e24bec7ba2f2634b602eee0b7e950193d5759
+  HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+  BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+  # Inner bound, shorter than the job's: the suite gets 50 minutes to finish.
+  SUITE_WAIT_SECONDS: "3000"
+
+jobs:
+  verdict:
+    name: Prova
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      # This workflow's own repository, at the commit the ruleset pinned: the scripts that decide.
+      - name: Check out the verdict
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: p6m-run/prova-gate
+          ref: ${{ github.workflow_sha }}
+          path: .prova-gate
+          persist-credentials: false
+
+      - name: Refuse a verdict read from anywhere else
+        env:
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          case "$WORKFLOW_REF" in
+            p6m-run/prova-gate/.github/workflows/verdict.yaml@*) ;;
+            *) echo "::error::This verdict runs only as p6m-run/prova-gate's workflow, not as $WORKFLOW_REF"; exit 1 ;;
+          esac
+
+      - name: Wait for the suite and gather the head's records
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash .prova-gate/scripts/collect.sh --repo "$GITHUB_REPOSITORY" --sha "$HEAD_SHA" \
+            --out "$RUNNER_TEMP/records/head" --wait "$SUITE_WAIT_SECONDS" --exclude-run "$GITHUB_RUN_ID"
+
+      - name: Gather the base's records
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash .prova-gate/scripts/collect.sh --repo "$GITHUB_REPOSITORY" --sha "$BASE_SHA" \
+            --out "$RUNNER_TEMP/records/base" --via-pull-request
+
+      # The retired list comes from the head: retiring a proof is the pull request's own change,
+      # and .prova/** needs code-owner review.
+      - name: Read the retired list
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/contents/.prova/retired.txt?ref=$HEAD_SHA" \
+            -H "Accept: application/vnd.github.raw" > "$RUNNER_TEMP/retired.txt" 2>/dev/null \
+            || : > "$RUNNER_TEMP/retired.txt"
+
+      # Only for the warning about records from a workflow the pull request changes: a list cut
+      # short (the API stops at 3000 files) loses a warning, never a failure.
+      - name: List the files the pull request changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$HEAD_SHA?per_page=100" \
+            --jq '.files[]?.filename' > "$RUNNER_TEMP/changed.txt" \
+            || { echo "::warning::Couldn't list the changed files; the changed-workflow warning is off for this run."; : > "$RUNNER_TEMP/changed.txt"; }
+
+      - name: Compare the head with the base
+        run: |
+          bash .prova-gate/scripts/compare.sh --head-sha "$HEAD_SHA" \
+            --head "$RUNNER_TEMP/records/head" --base "$RUNNER_TEMP/records/base" \
+            --retired "$RUNNER_TEMP/retired.txt" --changed "$RUNNER_TEMP/changed.txt"
+
+      # Claims and their covers bindings as the base declares them.
+      - name: Check out the base
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.BASE_SHA }}
+          path: base
+          persist-credentials: false
+
+      - name: Attest the base's claims against the head's records
+        working-directory: base
+        run: |
+          manifest=prova.toml; [ -f "$manifest" ] || manifest=.prova/prova.toml
+          if ! grep -qE '^\s*\[\[?specs' "$manifest" 2>/dev/null; then
+            echo "The base declares no claims ([specs]); the comparison above is the verdict."
+            exit 0
+          fi
+          archive="prova-${PROVA_VERSION}-linux-x86_64.tar.gz"
+          curl --fail --silent --show-error -L -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/prova-rs/prova/releases/download/${PROVA_VERSION}/${archive}"
+          echo "${PROVA_SHA256}  $RUNNER_TEMP/$archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/prova" && tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/prova"
+          prova=$(find "$RUNNER_TEMP/prova" -type f -name prova -perm -u+x | head -1)
+          args=()
+          while IFS= read -r f; do args+=(--record "$f"); done \
+            < <(find "$RUNNER_TEMP/records/head" -type f -name last-run.json | LC_ALL=C sort)
+          "$prova" attest "${args[@]}"

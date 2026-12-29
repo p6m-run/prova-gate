@@ -1,0 +1,7 @@
+# The verdict's own proofs. `prova` runs them; `prova owed` reconciles them with docs/design.md.
+[run]
+proofs = ["proofs"]
+
+[[specs.source]]
+type = "directory"
+path = "docs"
